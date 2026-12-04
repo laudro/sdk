@@ -1,5 +1,11 @@
 # @laudrohq/sdk
 
+## 0.10.3
+
+### Patch Changes
+
+- First release from the laudro/sdk repo. No code change.
+
 ## 0.10.2
 
 ### Patch Changes

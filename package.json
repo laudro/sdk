@@ -1,6 +1,6 @@
 {
   "name": "@laudrohq/sdk",
-  "version": "0.10.2",
+  "version": "0.10.3",
   "description": "Typed client for the Laudro /v1 API: framework-free core, a Next.js entry and a browser-safe forms entry.",
   "type": "module",
   "sideEffects": false,
