@@ -105,7 +105,7 @@ jobs:
     name: Tag and GitHub release
     needs: [version, publish]
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: write
     env:
@@ -123,9 +123,16 @@ jobs:
             echo "v$VERSION exists"
             exit 0
           fi
-          if ! npm view "@laudrohq/sdk@$VERSION" version >/dev/null 2>&1; then
-            echo "v$VERSION is not on npm; no release"
-            exit 0
-          fi
+          # npm takes a few minutes to show a new version: wait up to 5 minutes for it.
+          i=0
+          until npm view "@laudrohq/sdk@$VERSION" version --prefer-online >/dev/null 2>&1; do
+            i=$((i + 1))
+            if [ "$i" -ge 20 ]; then
+              echo "v$VERSION is not on npm; no release"
+              exit 0
+            fi
+            echo "v$VERSION is not on npm yet; waiting ($i/20)"
+            sleep 15
+          done
           notes="$(awk -v v="## $VERSION" '$0==v{f=1;next} /^## /{f=0} f' CHANGELOG.md)"
           gh release create "v$VERSION" --target "$GITHUB_SHA" --title "v$VERSION" --notes "${notes:-Release v$VERSION}"
