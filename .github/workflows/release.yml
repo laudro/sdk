@@ -1,0 +1,131 @@
+name: Release
+
+# Changesets, one merge: the pull request that changes the SDK also runs `pnpm version-packages`,
+# so its merge has no pending changeset and the publish job releases the new version to npmjs.com.
+# Fallback: a changeset that reaches main without a version bump gets a "Version packages" pull
+# request (its CI does not start by itself: close and reopen it).
+# Publishing uses npm trusted publishing (OIDC) from the `npm` environment: no npm token is stored
+# here. Only the publish job can get an OIDC token. Provenance starts once the repo is public.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  version:
+    name: Version pull request
+    if: github.ref == 'refs/heads/main' && github.repository == 'laudro/sdk'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      has-changesets: ${{ steps.changesets.outputs.has-changesets }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Version pull request
+        id: changesets
+        uses: changesets/action@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
+        with:
+          version-script: pnpm version-packages
+          commit-message: "chore: version packages"
+          pr-title: "chore: version packages"
+
+      - name: Version
+        id: version
+        run: echo "version=$(node -p 'require("./package.json").version')" >> "$GITHUB_OUTPUT"
+
+  publish:
+    name: Publish to npm
+    needs: version
+    if: needs.version.outputs.has-changesets == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Is this version on npm?
+        id: check
+        run: |
+          if npm view "@laudrohq/sdk@$VERSION" version >/dev/null 2>&1; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        if: steps.check.outputs.published == 'false'
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.check.outputs.published == 'false'
+        with:
+          node-version-file: .nvmrc
+          registry-url: https://registry.npmjs.org
+
+      - name: Build and check
+        if: steps.check.outputs.published == 'false'
+        run: pnpm install --frozen-lockfile && pnpm build && pnpm check:pack
+
+      # Trusted publishing needs npm 11.5.1 or later. Exact version, on purpose.
+      - name: Publish
+        if: steps.check.outputs.published == 'false'
+        run: |
+          npm install -g npm@11.19.1
+          npm publish --access public
+
+  release:
+    name: Tag and GitHub release
+    needs: [version, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Its own check, so a re-run still makes a release that failed after the npm publish.
+      - name: Create the release if it is missing
+        run: |
+          if gh release view "v$VERSION" >/dev/null 2>&1; then
+            echo "v$VERSION exists"
+            exit 0
+          fi
+          if ! npm view "@laudrohq/sdk@$VERSION" version >/dev/null 2>&1; then
+            echo "v$VERSION is not on npm; no release"
+            exit 0
+          fi
+          notes="$(awk -v v="## $VERSION" '$0==v{f=1;next} /^## /{f=0} f' CHANGELOG.md)"
+          gh release create "v$VERSION" --target "$GITHUB_SHA" --title "v$VERSION" --notes "${notes:-Release v$VERSION}"

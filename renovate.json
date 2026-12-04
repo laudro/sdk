@@ -1,0 +1,47 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    ":semanticCommitTypeAll(chore)",
+    "helpers:pinGitHubActionDigests"
+  ],
+  "timezone": "Europe/Tallinn",
+  "schedule": ["before 6am on monday"],
+  "prConcurrentLimit": 5,
+  "rangeStrategy": "bump",
+  "postUpdateOptions": ["pnpmDedupe"],
+  "lockFileMaintenance": {
+    "enabled": true,
+    "schedule": ["before 6am on monday"]
+  },
+  "packageRules": [
+    {
+      "description": "One weekly PR for all minor and patch updates.",
+      "matchUpdateTypes": ["minor", "patch"],
+      "matchCurrentVersion": "!/^0/",
+      "groupName": "minor and patch updates",
+      "groupSlug": "minor-patch"
+    },
+    {
+      "description": "Runtime dependencies: keep the lower bound, so sites are not forced onto a newer version.",
+      "matchDepTypes": ["dependencies"],
+      "rangeStrategy": "update-lockfile"
+    },
+    {
+      "description": "GitHub Actions are pinned to major versions; group their major bumps.",
+      "matchManagers": ["github-actions"],
+      "groupName": "github actions"
+    },
+    {
+      "description": "TypeScript stays on ~6.0 until typescript-eslint supports 6.1.",
+      "matchPackageNames": ["typescript"],
+      "allowedVersions": "~6.0"
+    },
+    {
+      "description": "@laudrohq/contracts is bundled into dist: a bump changes the public types, so it gets its own PR and needs a changeset.",
+      "matchPackageNames": ["@laudrohq/contracts"],
+      "automerge": false,
+      "prBodyNotes": ["Add a changeset (`pnpm changeset`): this bump changes what the SDK bundles."]
+    }
+  ]
+}
