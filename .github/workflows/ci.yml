@@ -1,5 +1,7 @@
 name: CI
 
+# The steps live in laudro/ci (one source of truth for every laudro repo). Fix them there.
+# This repo is public: it uses free GitHub runners, never Avrea.
 on:
   pull_request:
   push:
@@ -15,45 +17,10 @@ permissions:
 jobs:
   check:
     name: Lint, test, build, pack
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version-file: .nvmrc
-          cache: pnpm
-
-      - name: Install
-        run: pnpm install --frozen-lockfile
-
-      - name: Lint
-        run: pnpm lint
-
-      - name: Format
-        run: pnpm format:check
-
-      - name: Typecheck
-        run: pnpm typecheck
-
-      - name: Test
-        run: pnpm test
-
-      - name: Build
-        run: pnpm build
-
-      - name: Tarball check
-        run: pnpm check:pack
-
-      # npm refuses a dry run of a version that is already on npm, so skip it then.
-      - name: Publish dry run
-        run: |
-          version="$(node -p 'require("./package.json").version')"
-          if npm view "@laudrohq/sdk@$version" version >/dev/null 2>&1; then
-            echo "$version is on npm already; nothing to dry-run."
-          else
-            npm publish --dry-run
-          fi
+    uses: laudro/ci/.github/workflows/pnpm-check.yml@v1
+    permissions:
+      contents: read
+    with:
+      scripts: lint format:check typecheck test build check:pack
+      publish-dry-run: .
+      runs-on: ubuntu-latest
