@@ -1,6 +1,6 @@
 # @laudrohq/sdk
 
-Typed client for the Laudro `/v1` API, the backend for restaurant websites. One method per endpoint: `site`, `locations`, `hours`, `menus`, `lunch`, `page`, `packages`, `booking`, `checkPreview`, `bookingRequests.create`, `eventRequests.create`, `contact.create` and `track`.
+Typed client for the Laudro `/v1` API, the backend for restaurant websites. One method per endpoint: `site`, `locations`, `hours`, `menus`, `lunch`, `page`, `packages`, `booking`, `checkPreview`, `reservations.availability`, `reservations.create`, `bookingRequests.create`, `eventRequests.create`, `contact.create` and `track`.
 
 It runs on your server and keeps the site secret out of the browser. It also exports the zod schemas and types of the API (`@laudrohq/contracts`), `openNow`, `signFormToken`, `verifyWebhook` and `expandCacheTags`.
 
@@ -39,6 +39,34 @@ const status = openNow(hours.locations[0]!); // { open, closes_at, next_opens_at
 Errors throw `LaudroApiError` with `status`, `problem` and `fieldErrors`. The client type is `LaudroClient`. The old `RbApiError` and `RbClient` names still work but are deprecated.
 
 Form and write calls take `onResponse(headers)`, called with the headers of a good response (server side only). Site-kit reads the demo `laudro-debug` header there.
+
+## Instant reservations
+
+For a location whose `site().reservations` says `instant: true`, a guest can book a table that is confirmed at once. Check `availability`, then `create` with a stable idempotency key (one per guest attempt, kept across replays):
+
+```ts
+const { times } = await laudro.reservations.availability({
+  date: "2026-12-01",
+  party_size: 2,
+  location_id, // optional
+  area, // optional
+}); // never cached; advice only
+
+try {
+  const booking = await laudro.reservations.create(body, { idempotencyKey, ip });
+  // { id, status: "confirmed", reference }
+} catch (err) {
+  if (err instanceof LaudroReservationError) {
+    // err.code: "slot_taken" (offer err.alternatives), "idempotency_mismatch",
+    //           "instant_unavailable", "too_large"
+  } else if (err instanceof LaudroReservationOutcomeUnknownError) {
+    // Network failure or 5xx after retries: the booking may exist.
+    // Call create again with the same key and body. Do not tell the guest yet.
+  }
+}
+```
+
+The SDK sends the key as `Idempotency-Key` and reuses it on its own retries. Replaying the same key and body returns the same booking, so it is never booked twice. The same key with another body is `idempotency_mismatch`. On `instant_unavailable` and `too_large`, fall back to `bookingRequests.create` (a request, not a booking) or show the phone number. A site that only uses booking requests needs no change.
 
 ## Rules
 

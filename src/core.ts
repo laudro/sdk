@@ -1,4 +1,11 @@
-export { createClient, LaudroApiError, RbApiError, DEFAULT_REVALIDATE_SECONDS } from "./client";
+export {
+  createClient,
+  LaudroApiError,
+  LaudroReservationError,
+  LaudroReservationOutcomeUnknownError,
+  RbApiError,
+  DEFAULT_REVALIDATE_SECONDS,
+} from "./client";
 export type {
   LaudroClient,
   LaudroClientOptions,

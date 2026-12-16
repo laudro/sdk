@@ -1,5 +1,11 @@
 # @laudrohq/sdk
 
+## 0.11.0
+
+### Minor Changes
+
+- Add instant reservations: `reservations.availability` (never cached) and `reservations.create` with a caller-supplied idempotency key. Errors are `LaudroReservationError` (`code`, `alternatives`) and `LaudroReservationOutcomeUnknownError` (replay with the same key and body). `LaudroApiError` now keeps the raw response `body`. Needs `@laudrohq/contracts` 0.5.
+
 ## 0.10.3
 
 ### Patch Changes

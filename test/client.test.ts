@@ -1,6 +1,14 @@
 import { createHmac } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { createClient, openNow, parseRetryAfter, RbApiError, signFormToken } from "../src";
+import {
+  createClient,
+  LaudroReservationError,
+  LaudroReservationOutcomeUnknownError,
+  openNow,
+  parseRetryAfter,
+  RbApiError,
+  signFormToken,
+} from "../src";
 import { fieldErrors, submitForm } from "../src/forms";
 
 interface Call {
@@ -500,5 +508,152 @@ describe("guest bookings", () => {
     const b = mockFetch(problem(409));
     await expect(client(b.fetch).cancelGuestBooking("tok")).rejects.toMatchObject({ status: 409 });
     expect(b.calls).toHaveLength(1);
+  });
+});
+
+describe("instant reservations", () => {
+  const LOC = "00000000-0000-4000-8000-0000000000aa";
+  const RES = {
+    date: "2026-12-01",
+    time: "19:00",
+    party_size: 2,
+    name: "Test Guest",
+    email: "guest@example.com",
+    lang: "en" as const,
+    hp: "",
+    t: "1700000000.abc",
+  };
+  const CREATED = {
+    id: "00000000-0000-4000-8000-000000000001",
+    status: "confirmed",
+    reference: "AB12",
+  };
+  const coded = (status: number, code: string, extra: object = {}) =>
+    problem(status, { code, ...extra });
+  const keyOf = (c?: Call) => new Headers(c?.init.headers).get("idempotency-key");
+
+  it("availability sends the query and is never cached", async () => {
+    const m = mockFetch(json({ times: [] }));
+    await client(m.fetch).reservations.availability({
+      date: "2026-12-01",
+      party_size: 4,
+      area: "terrace",
+      location_id: LOC,
+    });
+    const c = m.calls[0];
+    expect(c?.url.pathname).toBe("/v1/reservations/availability");
+    expect(c?.url.searchParams.get("date")).toBe("2026-12-01");
+    expect(c?.url.searchParams.get("party_size")).toBe("4");
+    expect(c?.url.searchParams.get("area")).toBe("terrace");
+    expect(c?.url.searchParams.get("location_id")).toBe(LOC);
+    expect(c?.init.cache).toBe("no-store");
+  });
+
+  it("availability leaves out unset options", async () => {
+    const m = mockFetch(json({ times: [] }));
+    await client(m.fetch).reservations.availability({ date: "2026-12-01", party_size: 2 });
+    expect(m.calls[0]?.url.search).toBe("?date=2026-12-01&party_size=2");
+  });
+
+  it("create posts the body with the caller's key and returns the booking", async () => {
+    const m = mockFetch(json(CREATED, 201));
+    const out = await client(m.fetch).reservations.create(RES, {
+      idempotencyKey: "key-1",
+      ip: "203.0.113.7",
+    });
+    expect(out).toEqual(CREATED);
+    const c = m.calls[0];
+    expect(c?.url.pathname).toBe("/v1/reservations");
+    expect(c?.init.method).toBe("POST");
+    expect(keyOf(c)).toBe("key-1");
+    expect(new Headers(c?.init.headers).get("x-forwarded-for")).toBe("203.0.113.7");
+    expect(JSON.parse(String(c?.init.body))).toMatchObject({ time: "19:00", email: RES.email });
+  });
+
+  it("create checks the body first and needs a key", async () => {
+    const m = mockFetch(json(CREATED, 201));
+    const rb = client(m.fetch);
+    expect(() =>
+      rb.reservations.create({ ...RES, party_size: 0 }, { idempotencyKey: "k" }),
+    ).toThrow();
+    expect(() => rb.reservations.create(RES, { idempotencyKey: "" })).toThrow();
+    expect(m.calls).toHaveLength(0);
+  });
+
+  it("create reuses the key on a 5xx retry and on a network retry", async () => {
+    const a = mockFetch(coded(502, "x"), json(CREATED, 201));
+    await client(a.fetch).reservations.create(RES, { idempotencyKey: "k-5xx" });
+    expect(a.calls.map(keyOf)).toEqual(["k-5xx", "k-5xx"]);
+    const b = mockFetch(new TypeError("fetch failed"), json(CREATED, 201));
+    await client(b.fetch).reservations.create(RES, { idempotencyKey: "k-net" });
+    expect(b.calls.map(keyOf)).toEqual(["k-net", "k-net"]);
+  });
+
+  it("maps slot_taken with its alternatives", async () => {
+    const alternatives = [{ time: "19:30", start: "2026-12-01T17:30:00.000Z" }];
+    const m = mockFetch(coded(409, "slot_taken", { alternatives }));
+    const err = await client(m.fetch)
+      .reservations.create(RES, { idempotencyKey: "k" })
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(LaudroReservationError);
+    expect(err).toBeInstanceOf(RbApiError);
+    expect(err).toMatchObject({ status: 409, code: "slot_taken", alternatives });
+  });
+
+  it.each([
+    [409, "idempotency_mismatch"],
+    [503, "instant_unavailable"],
+    [422, "too_large"],
+  ])("maps %i %s", async (status, code) => {
+    const m = mockFetch(coded(status, code));
+    const err = await client(m.fetch)
+      .reservations.create(RES, { idempotencyKey: "k" })
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(LaudroReservationError);
+    expect(err).toMatchObject({ status, code, alternatives: [] });
+  });
+
+  it("keeps other errors as LaudroApiError, with field errors", async () => {
+    const m = mockFetch(
+      problem(422, { errors: [{ path: "phone", code: "invalid_phone", message: "Bad phone" }] }),
+    );
+    const err = await client(m.fetch)
+      .reservations.create(RES, { idempotencyKey: "k" })
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(RbApiError);
+    expect(err).not.toBeInstanceOf(LaudroReservationError);
+    expect((err as RbApiError).fieldErrors).toEqual({ phone: "Bad phone" });
+  });
+
+  it("an unknown outcome after retries says: replay with the same key", async () => {
+    const net = mockFetch(new TypeError("fetch failed"));
+    const e1 = await client(net.fetch)
+      .reservations.create(RES, { idempotencyKey: "k-unknown" })
+      .catch((e: unknown) => e);
+    expect(e1).toBeInstanceOf(LaudroReservationOutcomeUnknownError);
+    expect(e1).toMatchObject({ idempotencyKey: "k-unknown" });
+    expect(net.calls).toHaveLength(3);
+    const five = mockFetch(coded(500, "x"));
+    const e2 = await client(five.fetch)
+      .reservations.create(RES, { idempotencyKey: "k-500" })
+      .catch((e: unknown) => e);
+    expect(e2).toBeInstanceOf(LaudroReservationOutcomeUnknownError);
+    expect(e2).toMatchObject({ idempotencyKey: "k-500", status: 500 });
+  });
+
+  it("a replay with the same key and body returns the same booking", async () => {
+    const m = mockFetch(json(CREATED, 201));
+    const rb = client(m.fetch);
+    const a = await rb.reservations.create(RES, { idempotencyKey: "same" });
+    const b = await rb.reservations.create(RES, { idempotencyKey: "same" });
+    expect(b).toEqual(a);
+    expect(m.calls.map(keyOf)).toEqual(["same", "same"]);
+  });
+
+  it("keeps strict /v1 request-only usage: no reservation call, no extra header", async () => {
+    const m = mockFetch(json({ id: "00000000-0000-4000-8000-000000000001", status: "new" }));
+    await client(m.fetch).bookingRequests.create(BOOKING);
+    expect(m.calls).toHaveLength(1);
+    expect(m.calls[0]?.url.pathname).toBe("/v1/booking-requests");
   });
 });
