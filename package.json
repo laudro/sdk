@@ -1,6 +1,6 @@
 {
   "name": "@laudrohq/sdk",
-  "version": "0.10.3",
+  "version": "0.11.0",
   "description": "Typed client for the Laudro /v1 API: framework-free core, a Next.js entry and a browser-safe forms entry.",
   "type": "module",
   "sideEffects": false,
@@ -63,7 +63,7 @@
   "devDependencies": {
     "@changesets/cli": "^3.0.3",
     "@eslint/js": "^10.0.1",
-    "@laudrohq/contracts": "^0.1.0",
+    "@laudrohq/contracts": "^0.5.0",
     "@types/node": "^22.20.5",
     "eslint": "^10.15.0",
     "globals": "^17.14.0",

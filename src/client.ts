@@ -6,6 +6,8 @@ import {
   GuestBookingChange,
   LEGACY_PREVIEW_TOKEN_HEADER,
   Problem,
+  ReservationCreate,
+  ReservationError,
   TrackEvent,
   type BookingResponse,
   type BookingTimes,
@@ -23,10 +25,15 @@ import {
   type Page,
   type PreviewCheck,
   type RequestCreated,
+  type ReservationAvailability,
+  type ReservationAvailabilityQuery,
+  type ReservationCreated,
+  type ReservationErrorCode,
+  type ReservationTime,
   type Site,
   type HoursQuery,
 } from "@laudrohq/contracts";
-import type { z } from "zod";
+import { z } from "zod";
 import {
   isRetryableIdempotentWrite,
   isRetryableRead,
@@ -76,6 +83,8 @@ export class LaudroApiError extends Error {
     readonly problem: Problem | null,
     /** Seconds from the `Retry-After` header, when the API sent one (a 429 does). */
     readonly retryAfter?: number,
+    /** The parsed JSON body of the error response, as sent (it can hold fields `problem` drops). */
+    readonly body?: unknown,
   ) {
     super(problemMessage(status, problem));
     this.name = "LaudroApiError";
@@ -86,6 +95,49 @@ export class LaudroApiError extends Error {
     const out: Record<string, string> = {};
     for (const e of this.problem?.errors ?? []) out[e.path] ??= e.message;
     return out;
+  }
+}
+
+/**
+ * A definite refusal of `reservations.create`: nothing was booked. `code` is one of
+ * `slot_taken` (409, see `alternatives`), `idempotency_mismatch` (409, the key was used with
+ * another body), `instant_unavailable` (503) and `too_large` (422). For the last two, fall back
+ * to `bookingRequests.create` or the phone.
+ */
+export class LaudroReservationError extends LaudroApiError {
+  constructor(
+    status: number,
+    problem: Problem | null,
+    readonly code: ReservationErrorCode,
+    /** Up to 3 nearby free times; filled for `slot_taken`, empty otherwise. */
+    readonly alternatives: ReservationTime[],
+    retryAfter?: number,
+    body?: unknown,
+  ) {
+    super(status, problem, retryAfter, body);
+    this.name = "LaudroReservationError";
+  }
+}
+
+/**
+ * The outcome of `reservations.create` is unknown: the network failed, or the API answered 5xx,
+ * after the SDK's own retries. The booking may or may not exist. Call `create` again with the
+ * same `idempotencyKey` and the same body: if the booking was made, the API returns that same
+ * booking and does not book twice. Do not tell the guest it worked or failed before then.
+ */
+export class LaudroReservationOutcomeUnknownError extends Error {
+  constructor(
+    /** The key to replay with. */
+    readonly idempotencyKey: string,
+    /** HTTP status of the last answer, or undefined after a network error. */
+    readonly status?: number,
+    options?: { cause?: unknown },
+  ) {
+    super(
+      `Reservation outcome unknown${status ? ` (HTTP ${status})` : ""}: replay with the same idempotency key and body`,
+      options,
+    );
+    this.name = "LaudroReservationOutcomeUnknownError";
   }
 }
 
@@ -200,6 +252,7 @@ function build(options: LaudroClientOptions, previewToken: string | null) {
         res.status,
         parsed.success ? parsed.data : null,
         wait === null ? undefined : Math.ceil(wait / 1000),
+        json,
       );
     }
     return json as T;
@@ -208,10 +261,16 @@ function build(options: LaudroClientOptions, previewToken: string | null) {
   const read = <T>(path: string, tags: string[], query?: object) =>
     request<T>(path, { query: query as RequestOptions["query"], tags });
 
-  function write<S extends z.ZodType>(path: string, schema: S, body: z.input<S>, o?: WriteOptions) {
+  function write<S extends z.ZodType, R = RequestCreated>(
+    path: string,
+    schema: S,
+    body: z.input<S>,
+    o?: WriteOptions,
+  ) {
     // Check on our side first, so a typo fails fast with the same field paths as the API.
     const parsed = schema.parse(body);
-    return request<RequestCreated>(path, {
+    // The key is picked once here, so every retry of this call sends the same one.
+    return request<R>(path, {
       method: "POST",
       body: parsed,
       idempotent: true,
@@ -220,6 +279,40 @@ function build(options: LaudroClientOptions, previewToken: string | null) {
         "idempotency-key": o?.idempotencyKey ?? crypto.randomUUID(),
         ...(o?.ip ? { "x-forwarded-for": o.ip } : {}),
       },
+    });
+  }
+
+  function createReservation(
+    body: ReservationCreate,
+    o: WriteOptions & { idempotencyKey: string },
+  ): Promise<ReservationCreated> {
+    const key = z.string().min(1, "idempotencyKey is required").parse(o.idempotencyKey);
+    return write<typeof ReservationCreate, ReservationCreated>(
+      "/reservations",
+      ReservationCreate,
+      body,
+      { ...o, idempotencyKey: key },
+    ).catch((err: unknown) => {
+      if (err instanceof LaudroApiError) {
+        const coded = ReservationError.safeParse(err.body);
+        if (coded.success) {
+          const c = coded.data;
+          throw new LaudroReservationError(
+            err.status,
+            err.problem,
+            c.code,
+            c.code === "slot_taken" ? c.alternatives : [],
+            err.retryAfter,
+            err.body,
+          );
+        }
+        if (err.status >= 500) {
+          throw new LaudroReservationOutcomeUnknownError(key, err.status, { cause: err });
+        }
+        throw err;
+      }
+      // fetch failed on every attempt: the API may have stored the booking.
+      throw new LaudroReservationOutcomeUnknownError(key, undefined, { cause: err });
     });
   }
 
@@ -257,6 +350,31 @@ function build(options: LaudroClientOptions, previewToken: string | null) {
     bookingRequests: {
       create: (body: BookingRequestCreate, o?: WriteOptions) =>
         write("/booking-requests", BookingRequestCreate, body, o),
+    },
+    /**
+     * Instant reservations: a booking confirmed at once, for locations whose `site().reservations`
+     * (or `booking().locations[].reservations`) says `instant: true`. Otherwise use
+     * `bookingRequests.create`.
+     */
+    reservations: {
+      /** Free start times for a date and party size. Advice only (`create` checks again). Never cached. */
+      availability: (q: ReservationAvailabilityQuery) =>
+        request<ReservationAvailability>("/reservations/availability", {
+          query: q as RequestOptions["query"],
+          revalidate: 0,
+        }),
+      /**
+       * Book a table. The caller picks `idempotencyKey` (a stable id for this guest attempt,
+       * for example one UUID per form) and sends the same key on every replay. The SDK reuses
+       * it on its own network and 5xx retries. Replaying the same key and body returns the same
+       * booking; the same key with another body is `idempotency_mismatch`.
+       *
+       * Resolves with the `ReservationCreated` (201). Throws `LaudroReservationError` for a
+       * definite refusal (`code`, and `alternatives` on `slot_taken`), and
+       * `LaudroReservationOutcomeUnknownError` when the result is unknown: replay with the same
+       * key and body.
+       */
+      create: createReservation,
     },
     /**
      * The guest manage link: the booking of the token from the link in the guest message.

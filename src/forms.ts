@@ -15,6 +15,13 @@ export {
   EventRequestCreate,
   Problem,
   RequestCreated,
+  ReservationAvailability,
+  ReservationAvailabilityQuery,
+  ReservationCreate,
+  ReservationCreated,
+  ReservationError,
+  ReservationErrorCode,
+  ReservationTime,
   TrackEvent,
 } from "@laudrohq/contracts";
 export type { ProblemFieldError } from "@laudrohq/contracts";
