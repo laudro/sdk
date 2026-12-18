@@ -1,4 +1,4 @@
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
   createClient,
@@ -287,10 +287,11 @@ describe("writes", () => {
 });
 
 describe("signFormToken", () => {
-  it("matches the backend format <unix>.<hex hmac of rb-form:unix>", async () => {
+  it("matches the backend v2 format <unix>.<hex hmac of laudro-form2:unix, keyed by sha256 hex of the secret>", async () => {
     const now = new Date("2026-11-16T10:00:00Z");
     const unix = Math.floor(now.getTime() / 1000);
-    const expected = createHmac("sha256", "rbs_test").update(`rb-form:${unix}`).digest("hex");
+    const key = createHash("sha256").update("rbs_test", "utf8").digest("hex");
+    const expected = createHmac("sha256", key).update(`laudro-form2:${unix}`).digest("hex");
     await expect(signFormToken("rbs_test", now)).resolves.toBe(`${unix}.${expected}`);
   });
 });
