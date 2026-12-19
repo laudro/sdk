@@ -40,6 +40,12 @@ Errors throw `LaudroApiError` with `status`, `problem` and `fieldErrors`. The cl
 
 Form and write calls take `onResponse(headers)`, called with the headers of a good response (server side only). Site-kit reads the demo `laudro-debug` header there.
 
+## Form token
+
+Guest forms carry a form token `t`. Sign it on your server when the form renders with `signFormToken(secret)` and put it in a hidden field. From 0.12.0 the SDK signs version 2 of the token: `<unix>.<hex HMAC-SHA256(key = sha256 hex of the site secret, "laudro-form2:<unix>")>`. A form that was opened before a site secret rotation then still arrives during the 24-hour overlap. Version 2 needs an API that answers `form_expired` (any production API since 2026-12-18).
+
+When the token is too old, too new or signed with a key the site no longer has, the API answers `409` with problem type `.../problems/form_expired` and stores nothing. Get a fresh token and send the form once more; if that also fails, ask the guest to reload the page. `@laudrohq/site-kit` does this for you.
+
 ## Instant reservations
 
 For a location whose `site().reservations` says `instant: true`, a guest can book a table that is confirmed at once. Check `availability`, then `create` with a stable idempotency key (one per guest attempt, kept across replays):
